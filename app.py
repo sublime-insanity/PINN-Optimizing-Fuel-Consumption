@@ -27,6 +27,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 import data_config as cfg
+import ui_theme as ui
 
 ROOT = Path(__file__).resolve().parent
 RESULTS = ROOT / "results"
@@ -35,10 +36,12 @@ PY = sys.executable
 HAS_DATA = (ROOT / "data" / "csv_output" / "de440s" / "moon_trajectory.csv").exists()
 DAY = cfg.DAY
 
-COLORS = {"Easy QP": "#d62728", "Hard NLP": "#2ca02c", "Hard PINN": "#1f77b4", "rollout": "#ff7f0e"}
+COLORS = ui.SERIES
 PERT_LABELS = {"none": "None (ideal two-body)", "j2": "Earth J2 only", "full": "J2 + Moon + Sun (DE440s)"}
 
-st.set_page_config(page_title="LEO→GEO Transfer Lab", page_icon="🛰️", layout="wide")
+st.set_page_config(page_title="TRANSFER/LAB · LEO→GEO", page_icon="🛰️", layout="wide")
+st.html(ui.CSS)
+ui.register_plotly_template()
 
 
 # --------------------------------------------------------------------------
@@ -93,6 +96,13 @@ def pert_args(pert: str, epoch: str) -> list[str]:
     return [] if pert == "none" else ["--pert", pert, "--epoch", epoch]
 
 
+def style_titles(fig):
+    """Subplot titles in the lab's small, wide-tracked uppercase."""
+    for ann in fig.layout.annotations:
+        ann.text = ann.text.upper()
+    fig.update_annotations(font=dict(family=ui.FONT_MONO, size=10, color=ui.GREY))
+
+
 def fig_controls_states(t_s, X, U, name, mode="linear", t_u=None, extra=None):
     """2x2 plotly figure: thrust components, |T|, radius, mass."""
     t_d = np.asarray(t_s) / DAY
@@ -102,11 +112,11 @@ def fig_controls_states(t_s, X, U, name, mode="linear", t_u=None, extra=None):
     fig = make_subplots(rows=2, cols=2, shared_xaxes=True, vertical_spacing=0.1, horizontal_spacing=0.08,
                         subplot_titles=("Thrust components [N]", "Thrust magnitude [N]",
                                         "Radius [km]", "Mass [kg]"))
-    fig.add_trace(go.Scatter(x=t_u, y=U[0], name="T_r", line=dict(color="#9467bd", shape=shape)), 1, 1)
+    fig.add_trace(go.Scatter(x=t_u, y=U[0], name="T_r", line=dict(color="#9a9a9a", shape=shape, dash="dot")), 1, 1)
     fig.add_trace(go.Scatter(x=t_u, y=U[1], name="T_θ", line=dict(color=c, shape=shape)), 1, 1)
     fig.add_trace(go.Scatter(x=t_u, y=np.hypot(U[0], U[1]), name="|T|", showlegend=False,
                              line=dict(color=c, shape=shape)), 1, 2)
-    fig.add_hline(y=cfg.T_MAX, line_dash="dot", line_color="gray", row=1, col=2,
+    fig.add_hline(y=cfg.T_MAX, line_dash="dot", line_color=ui.RED, row=1, col=2,
                   annotation_text="T_max", annotation_position="top left")
     fig.add_trace(go.Scatter(x=t_d, y=X[0] / 1e3, name=f"{name} r", line=dict(color=c)), 2, 1)
     if X.shape[0] > 4:
@@ -115,6 +125,7 @@ def fig_controls_states(t_s, X, U, name, mode="linear", t_u=None, extra=None):
         for tr, row, col in extra:
             fig.add_trace(tr, row, col)
     fig.update_xaxes(title_text="time [days]", row=2)
+    style_titles(fig)
     fig.update_layout(height=560, margin=dict(l=10, r=10, t=40, b=10),
                       legend=dict(orientation="h", y=-0.12))
     return fig
@@ -125,9 +136,10 @@ def fig_losses(hist: dict):
     for i, key in enumerate(("total", "ode", "bc", "fuel")):
         y = np.abs(np.asarray(hist[key], dtype=float))
         fig.add_trace(go.Scatter(x=np.asarray(hist["step"]), y=np.where(y > 0, y, np.nan),
-                                 line=dict(color="#1f77b4", width=1.2), showlegend=False), 1, i + 1)
+                                 line=dict(color=ui.RED, width=1.2), showlegend=False), 1, i + 1)
         fig.update_yaxes(type="log", row=1, col=i + 1)
     fig.update_xaxes(title_text="iteration")
+    style_titles(fig)
     fig.update_layout(height=280, margin=dict(l=10, r=10, t=40, b=10))
     return fig
 
@@ -145,8 +157,7 @@ def show_figures(folder: Path, names: list[str]):
 # Sidebar: global settings
 # --------------------------------------------------------------------------
 with st.sidebar:
-    st.title("🛰️ Transfer Lab")
-    st.caption("Low-thrust LEO → GEO fuel optimization")
+    st.html(ui.sidebar_brand_html())
     case = st.selectbox("Scenario", list(cfg.SCENARIOS),
                         format_func=lambda k: {"leo_geo": "LEO → GEO (mission)",
                                                "close_test": "Close-orbit test (7000 → 7050 km)"}.get(k, k))
@@ -163,24 +174,23 @@ with st.sidebar:
                                disabled=pert != "full",
                                help="Sets where the Moon and Sun are (DE440s ephemeris).")
     epoch = f"{epoch_date.isoformat()}T00:00:00"
-    st.divider()
     t_f = tf_days * DAY if tf_days > 0 else sc.t_f
-    st.markdown(
-        f"**{sc.r_init/1e3:,.0f} km → {sc.r_target/1e3:,.0f} km**  \n"
-        f"{t_f/DAY:g} days · T_max {cfg.T_MAX:g} N · m₀ {cfg.M0:g} kg · Isp {cfg.ISP:g} s  \n"
-        f"Ideal Δv {abs(np.sqrt(cfg.MU_EARTH/sc.r_init)-np.sqrt(cfg.MU_EARTH/sc.r_target)):,.0f} m/s"
-    )
+    dv_ideal = abs(np.sqrt(cfg.MU_EARTH / sc.r_init) - np.sqrt(cfg.MU_EARTH / sc.r_target))
+    st.html(ui.kv_html([("Orbit", f"{sc.r_init/1e3:,.0f} → {sc.r_target/1e3:,.0f} km"),
+                        ("Duration", f"{t_f/DAY:g} d"), ("Thrust", f"{cfg.T_MAX:g} N"),
+                        ("Mass", f"{cfg.M0:g} kg"), ("Isp", f"{cfg.ISP:g} s"),
+                        ("Ideal Δv", f"{dv_ideal:,.0f} m/s"), ("Physics", pert.upper())]))
     if not HAS_DATA:
         st.warning("DE440s data not found in data/, so Moon/Sun options are hidden.")
 
 suffix = "" if pert == "none" else f"_{pert}"
 tag = f"{case}{suffix}"
 
-st.title("LEO → GEO Transfer Lab")
-st.caption("Run each solver with your settings, watch it work, and check the answer against the true physics.")
+import dataclasses as _dc  # noqa: E402
+st.html(ui.hero_html(_dc.replace(sc, epoch_utc=epoch), t_f / DAY, dv_ideal))
 
-tabs = st.tabs(["✅ Checks", "📐 Easy QP", "🧮 Hard NLP", "🧠 Hard PINN", "📊 Compare",
-                "🌙 Perturbations", "🔎 Results explorer"])
+tabs = st.tabs(["01 · Checks", "02 · Easy QP", "03 · Hard NLP", "04 · Hard PINN", "05 · Compare",
+                "06 · Perturbations", "07 · Results"])
 
 # --------------------------------------------------------------------------
 # 1. Checks
@@ -468,7 +478,7 @@ with tabs[6]:
                 k = st.radio("Plot", names, horizontal=True)
                 i = names.index(k)
                 y = X[i] / 1e3 if i == 0 else X[i]
-                fig = go.Figure(go.Scatter(x=d["t"] / DAY, y=y, line=dict(color="#1f77b4")))
+                fig = go.Figure(go.Scatter(x=d["t"] / DAY, y=y, line=dict(color=ui.RED)))
                 fig.update_layout(height=380, xaxis_title="time [days]", yaxis_title=k,
                                   margin=dict(l=10, r=10, t=10, b=10))
                 st.plotly_chart(fig, key="explorer_plot")

@@ -142,6 +142,8 @@ ephemeris.py          DE440s Moon/Sun interpolation + Moon/Sun/J2 perturbing acc
 perturbation_check.py fly Hard solutions through perturbed dynamics
 data/                 JPL DE440s kernels and Earth/Moon/Sun CSVs (see data/README.md)
 app.py                Streamlit UI: run every solver, watch training, compare, run the tests
+ui_theme.py           the app's look (black/red sci-fi theme, animated orbit header, plot template)
+.streamlit/config.toml  Streamlit dark theme
 tests/                pytest suite (physics, Jacobians, solvers, ephemeris; ~5 s)
 requirements.txt      pinned package versions
 results/              *.npz / *.csv solver outputs, comparison_table_<case>.csv, PINN weights (.pt)
@@ -170,13 +172,13 @@ departure date in the sidebar, then use the tabs:
 
 | Tab | What it does |
 |---|---|
-| ✅ Checks | Runs the pytest suite, the linearization self-check and the ephemeris check |
-| 📐 Easy QP | Solves the convex QP (solver, discretization, N) and plots it against the true nonlinear rollout |
-| 🧮 Hard NLP | Runs the SLSQP collocation (N, initial guess, tolerance) |
-| 🧠 Hard PINN | Trains the PINN with a live progress bar and live loss curves (quick, default or custom budget and weights) |
-| 📊 Compare | Flies every solver's thrust through the true dynamics and shows the comparison table and figures; one button runs the whole pipeline |
-| 🌙 Perturbations | Measures how much J2, the Moon and the Sun move the two-body-optimal solutions |
-| 🔎 Results explorer | Browses every saved `.npz` result and downloads its CSV |
+| 01 · Checks | Runs the pytest suite, the linearization self-check and the ephemeris check |
+| 02 · Easy QP | Solves the convex QP (solver, discretization, N) and plots it against the true nonlinear rollout |
+| 03 · Hard NLP | Runs the SLSQP collocation (N, initial guess, tolerance) |
+| 04 · Hard PINN | Trains the PINN with a live progress bar and live loss curves (quick, default or custom budget and weights) |
+| 05 · Compare | Flies every solver's thrust through the true dynamics and shows the comparison table and figures; one button runs the whole pipeline |
+| 06 · Perturbations | Measures how much J2, the Moon and the Sun move the two-body-optimal solutions |
+| 07 · Results | Browses every saved `.npz` result and downloads its CSV |
 
 Every button runs the same command-line scripts as below, so results saved from the app and
 from the terminal are interchangeable. Tip: start with the close-orbit test scenario, where
