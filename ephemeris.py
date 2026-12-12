@@ -48,7 +48,7 @@ DATA_DIR = Path(__file__).resolve().parent / "data" / "csv_output" / "de440s"
 # Gravitational parameters [m^3/s^2] (DE440) and Earth's J2 (EGM2008)
 MU_MOON = 4.9028000661e12
 MU_SUN = 1.32712440041279e20
-J2_EARTH = 1.08262668e-3
+J2_EARTH = cfg.J2_EARTH
 
 J2000_UTC = np.datetime64("2000-01-01T11:58:55.816")   # UTC of ET = 0
 
@@ -111,6 +111,43 @@ class Perturbations:
         et = self.et0 + cfg.to_si(t, "time")
         return self.eph.moon(et) / cfg.DU, self.eph.sun(et) / cfg.DU
 
+    def averaged(self, t, r, n_phi: int = 16):
+        """Orbit-averaged perturbation (a_r, a_theta) at canonical times t and radii r.
+
+        J2 is exact (it does not depend on theta). The Moon and Sun terms are
+        averaged over n_phi spacecraft phases around a circle of radius r, which
+        removes the twice-per-revolution tidal oscillation that coarse
+        collocation grids cannot resolve and keeps the slowly varying part.
+        """
+        t = np.atleast_1d(np.asarray(t, dtype=float))
+        r = np.atleast_1d(np.asarray(r, dtype=float))
+        a_r = -self.j2_coef / r**4 if self.j2 else np.zeros_like(r)
+        a_t = np.zeros_like(r)
+        if self.moon or self.sun:
+            phi = 2 * np.pi * (np.arange(n_phi) + 0.5) / n_phi
+            c, s = np.cos(phi), np.sin(phi)
+            e_r = np.stack([c, s, 0 * c], axis=-1)                    # (P, 3)
+            e_t = np.stack([-s, c, 0 * c], axis=-1)
+            pos = r[:, None, None] * e_r[None]                        # (K, P, 3)
+            Rm, Rs = self.third_body_positions(t)                     # (K, 3)
+            for on, R, mu in ((self.moon, Rm, self.mu_moon), (self.sun, Rs, self.mu_sun)):
+                if not on:
+                    continue
+                d = R[:, None, :] - pos
+                acc = mu * (d / np.linalg.norm(d, axis=-1, keepdims=True) ** 3
+                            - (R / np.linalg.norm(R, axis=-1, keepdims=True) ** 3)[:, None, :])
+                a_r = a_r + np.mean(np.sum(acc * e_r, axis=-1), axis=1)
+                a_t = a_t + np.mean(np.sum(acc * e_t, axis=-1), axis=1)
+        return a_r, a_t
+
+    def averaged_with_dr(self, t, r, n_phi: int = 16):
+        """averaged() plus its derivatives with respect to r (central differences)."""
+        a_r, a_t = self.averaged(t, r, n_phi)
+        h = 1e-6 * np.atleast_1d(r)
+        ap_r, ap_t = self.averaged(t, r + h, n_phi)
+        am_r, am_t = self.averaged(t, r - h, n_phi)
+        return a_r, a_t, (ap_r - am_r) / (2 * h), (ap_t - am_t) / (2 * h)
+
     def __call__(self, t, r, th):
         r = np.asarray(r, dtype=float)
         th = np.asarray(th, dtype=float)
@@ -133,6 +170,25 @@ class Perturbations:
                 a_r = a_r + np.sum(acc * e_r, axis=-1)
                 a_t = a_t + np.sum(acc * e_t, axis=-1)
         return a_r, a_t
+
+
+# Perturbation modes shared by the Hard solvers and the evaluation scripts
+PERT_MODES = {
+    "none": None,                                    # ideal two-body problem
+    "j2": dict(moon=False, sun=False, j2=True),      # Earth oblateness only
+    "full": dict(moon=True, sun=True, j2=True),      # J2 + DE440s Moon and Sun
+}
+
+
+def make_perturbations(sc: cfg.Scenario, mode: str, eph: Ephemeris | None = None):
+    """Perturbations for a mode name ('none' -> None)."""
+    kw = PERT_MODES[mode]
+    return None if kw is None else Perturbations(sc, eph, **kw)
+
+
+def result_suffix(mode: str) -> str:
+    """File-name suffix for a perturbation mode: '' for 'none', else '_<mode>'."""
+    return "" if mode == "none" else f"_{mode}"
 
 
 if __name__ == "__main__":

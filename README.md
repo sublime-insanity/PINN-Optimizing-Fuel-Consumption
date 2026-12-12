@@ -94,21 +94,41 @@ Peak accelerations compared with the 1 mm/s² thrust: J2 is 12.5 mm/s² in LEO (
 radial) and 0.008 mm/s² at GEO; the Moon is 0.001 (LEO) to 0.007 (GEO) mm/s²; the Sun is
 0.0004 to 0.003 mm/s².
 
-Flying the two-body-optimal Hard thrust profiles through the perturbed dynamics (`leo_geo`):
+Rollouts under J2 start on the J2-corrected circular LEO orbit (5.5 m/s faster than the
+two-body one), and the target is the J2-corrected circular GEO orbit.
+
+**Two-body-optimal thrust flown through perturbed dynamics** (`perturbation_check.py`, `leo_geo`):
 
 | Rollout | NLP r error | NLP v error | PINN r error | PINN v error |
 |---|---|---|---|---|
 | two-body | −10 km | 0.5 m/s | 112 km | 3.9 m/s |
-| + J2 | −79 km | 3.6 m/s | 46 km | 1.6 m/s |
+| + J2 | 80 km | 2.8 m/s | 203 km | 7.2 m/s |
 | + Moon | −10 km | 0.5 m/s | 113 km | 4.0 m/s |
 | + Sun | −10 km | 0.5 m/s | 112 km | 3.9 m/s |
-| Moon + Sun + J2 | −79 km | 3.5 m/s | 46 km | 1.6 m/s |
+| Moon + Sun + J2 | 81 km | 2.9 m/s | 204 km | 7.3 m/s |
 
-J2 dominates the in-plane error: under J2 the two-body circular LEO speed is 5.5 m/s too
-slow, so the orbit starts slightly eccentric (±20 km per revolution). The Moon and Sun change
-the final in-plane orbit by less than 1 km because their pull averages out over ~770
-revolutions. Their real effect on GEO is out of plane (inclination drift of roughly 0.8°/year),
-which this 2D model cannot represent.
+**Perturbation-aware optimization** (`--pert full`, judged with the full Moon + Sun + J2 dynamics):
+
+| | Hard NLP | Hard PINN |
+|---|---|---|
+| Fuel | 144.5 kg | 144.7 kg |
+| Final radius error, true rollout | −10 km | 137 km |
+| Final velocity error, true rollout | 0.9 m/s | 4.8 m/s |
+| Solve time | 17 s | 228 s |
+
+Including the perturbations in the optimization cuts the NLP's arrival error about 8×, back
+to the accuracy it has in the ideal two-body world. The PINN improves from 204 km to 137 km.
+Fuel barely changes (about 0.1 kg).
+
+In the optimizers, J2 is exact. The Moon and Sun are **orbit-averaged** (`Perturbations.averaged`):
+their pull is averaged over one revolution at each time. The collocation grids sample only a
+few points per orbit, so they cannot resolve the twice-per-revolution tidal oscillation; the
+averaged term keeps the slowly varying part. The true-rollout check always uses the full,
+un-averaged forces.
+
+J2 dominates the in-plane error. The Moon and Sun change the final in-plane orbit by less
+than 1 km because their pull averages out over ~770 revolutions. Their real effect on GEO
+is out of plane (inclination drift of roughly 0.8°/year), which this 2D model cannot represent.
 
 ## Project structure
 
@@ -126,7 +146,8 @@ results/              *.npz / *.csv solver outputs, comparison_table_<case>.csv,
 figures/<case>/       trajectory_2d.png, controls_and_mass.png, pinn_convergence.png, perturbation_effect.png
 ```
 
-All outputs are named by scenario, e.g. `results/hard_pinn_leo_geo.npz`.
+All outputs are named by scenario, e.g. `results/hard_pinn_leo_geo.npz`; perturbation-aware runs add
+the mode (`results/hard_nlp_leo_geo_full.npz`, `figures/leo_geo_full/`).
 
 ## Running the pipeline
 
@@ -145,6 +166,11 @@ python solve_hard_nlp.py --case leo_geo       # ~10 s
 python solve_hard_pinn.py --case leo_geo      # ~3-4 min on a laptop CPU
 python evaluate_and_plot.py --case leo_geo    # ~1 min (nonlinear rollouts)
 python perturbation_check.py --case leo_geo   # ~1 min (Moon/Sun/J2 rollouts)
+
+# perturbation-aware optimization (J2 + DE440s Moon and Sun), judged with the same physics
+python solve_hard_nlp.py --case leo_geo --pert full
+python solve_hard_pinn.py --case leo_geo --pert full
+python evaluate_and_plot.py --case leo_geo --pert full
 ```
 
 Repeat the last three commands with `--case close_test` for the validation scenario.
@@ -161,9 +187,9 @@ then run the same `python ...` commands.
 
 ```
 solve_easy_qp.py     --case {all,leo_geo,close_test} --solver {CLARABEL,OSQP} --method {zoh,euler} --N --tf-days
-solve_hard_pinn.py   --adam-steps 6000 --lbfgs-iters 300 --width 128 --depth 4 --M 2000 --w-fuel 1 --w-phys 1e5 --w-bc 1e5
-solve_hard_nlp.py    --N 150 --init {spiral,linear,easy_qp} --maxiter 500 --ftol 1e-7
-evaluate_and_plot.py --rk-method RK45 --rtol 1e-9 --dpi 300
+solve_hard_pinn.py   --pert {none,j2,full} --epoch 2027-01-01T00:00:00 --adam-steps 6000 --lbfgs-iters 300 --width 128 --depth 4 --M 2000 --w-fuel 1 --w-phys 1e5 --w-bc 1e5
+solve_hard_nlp.py    --pert {none,j2,full} --epoch 2027-01-01T00:00:00 --N 150 --init {spiral,linear,easy_qp} --maxiter 500 --ftol 1e-7
+evaluate_and_plot.py --pert {none,j2,full} --rk-method RK45 --rtol 1e-9 --dpi 300
 ```
 
 ## Limitations

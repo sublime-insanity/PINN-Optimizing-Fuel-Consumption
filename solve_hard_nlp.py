@@ -22,6 +22,7 @@ Usage
     python solve_hard_nlp.py                       # leo_geo, N = 150
     python solve_hard_nlp.py --case close_test --N 120
     python solve_hard_nlp.py --init easy_qp --maxiter 300
+    python solve_hard_nlp.py --pert full               # with J2 + Moon + Sun (DE440s)
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 import data_config as cfg
+from ephemeris import PERT_MODES, make_perturbations, result_suffix
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 EPS_THRUST = 1e-8
@@ -43,8 +45,12 @@ EPS_THRUST = 1e-8
 # --------------------------------------------------------------------------
 # Dynamics and analytic Jacobians (vectorised over nodes)
 # --------------------------------------------------------------------------
-def rhs_jac(X, U):
-    """f(X, U) (5, K), df/dX (5, 5, K), df/dU (5, 2, K) in canonical units."""
+def rhs_jac(X, U, t=None, pert=None):
+    """f(X, U) (5, K), df/dX (5, 5, K), df/dU (5, 2, K) in canonical units.
+
+    pert: optional ephemeris.Perturbations, applied orbit-averaged (exact J2,
+    Moon/Sun averaged over one revolution) at node times t.
+    """
     r, th, vr, vt, m = X
     Tr, Tt = U
     c = cfg.C_EXHAUST_C
@@ -73,17 +79,26 @@ def rhs_jac(X, U):
     Ju[3, 1] = 1.0 / m
     Ju[4, 0] = -Tr / (s * c)
     Ju[4, 1] = -Tt / (s * c)
+    if pert is not None:
+        a_r, a_t, dar_dr, dat_dr = pert.averaged_with_dr(t, r)
+        f[2] += a_r
+        f[3] += a_t
+        Jx[2, 0] += dar_dr
+        Jx[3, 0] += dat_dr
     return f, Jx, Ju
 
 
 class Collocation:
     """Trapezoidal transcription with variable scaling X = sx * Zx, U = T_max * Zu."""
 
-    def __init__(self, sc: cfg.Scenario, N: int):
+    def __init__(self, sc: cfg.Scenario, N: int, pert=None):
         self.sc, self.N, self.K = sc, N, N + 1
         self.h = sc.tf_c / N
+        self.pert = pert
+        j2 = bool(pert is not None and pert.j2)
+        self.t_nodes = np.linspace(0.0, sc.tf_c, self.K)
         tau = np.linspace(0.0, 1.0, self.K)
-        self.Xref, _ = sc.spiral_guess(tau)                 # offset: spiral guess at nodes
+        self.Xref, _ = sc.spiral_guess(tau, j2)             # offset: spiral guess at nodes
         Xg, _ = sc.spiral_guess(np.linspace(0, 1, 2001))
         dr = abs(Xg[0, -1] - Xg[0, 0])
         dv = abs(Xg[3, -1] - Xg[3, 0])
@@ -106,8 +121,8 @@ class Collocation:
             cfg.T_MAX_C / cfg.C_EXHAUST_C,
         ])
         self.nz = 7 * self.K
-        self.x_start = np.append(sc.initial_state_abs(), cfg.M0_C)
-        self.x_target = sc.target_state_abs()
+        self.x_start = np.append(sc.initial_state_abs(j2), cfg.M0_C)
+        self.x_target = sc.target_state_abs(j2)
         self.tmask = sc.terminal_mask()
 
         # Index helpers into z
@@ -139,7 +154,7 @@ class Collocation:
     # ---- equality: defects + boundary conditions ----
     def eq(self, z):
         X, U = self.unpack(z)
-        f, _, _ = rhs_jac(X, U)
+        f, _, _ = rhs_jac(X, U, self.t_nodes, self.pert)
         D = X[:, 1:] - X[:, :-1] - 0.5 * self.h * (f[:, 1:] + f[:, :-1])
         D /= self.ds[:, None]
         bc0 = (X[:, 0] - self.x_start) / self.sx
@@ -148,7 +163,7 @@ class Collocation:
 
     def eq_jac(self, z):
         X, U = self.unpack(z)
-        _, Jx, Ju = rhs_jac(X, U)
+        _, Jx, Ju = rhs_jac(X, U, self.t_nodes, self.pert)
         N, K, h, sx, su, ds = self.N, self.K, self.h, self.sx, self.su, self.ds
         n_bcN = int(self.tmask.sum())
         J = np.zeros((5 * N + 5 + n_bcN, self.nz))
@@ -204,19 +219,19 @@ class Collocation:
     def max_defect(self, z):
         """Max |defect| per state, in canonical units (unscaled)."""
         X, U = self.unpack(z)
-        f, _, _ = rhs_jac(X, U)
+        f, _, _ = rhs_jac(X, U, self.t_nodes, self.pert)
         D = X[:, 1:] - X[:, :-1] - 0.5 * self.h * (f[:, 1:] + f[:, :-1])
         return np.abs(D).max(axis=1)
 
 
-def initial_guess(sc: cfg.Scenario, N: int, kind: str):
+def initial_guess(sc: cfg.Scenario, N: int, kind: str, j2: bool = False):
     tau = np.linspace(0.0, 1.0, N + 1)
-    Xs, Us = sc.spiral_guess(tau)
+    Xs, Us = sc.spiral_guess(tau, j2)
     if kind == "spiral":
         return Xs, Us
     if kind == "linear":
-        x0 = np.append(sc.initial_state_abs(), cfg.M0_C)
-        xN = np.append(sc.target_state_abs(), Xs[4, -1])
+        x0 = np.append(sc.initial_state_abs(j2), cfg.M0_C)
+        xN = np.append(sc.target_state_abs(j2), Xs[4, -1])
         xN[1] = Xs[1, -1]
         X = x0[:, None] + (xN - x0)[:, None] * tau
         return X, Us
@@ -248,6 +263,9 @@ def main():
     p.add_argument("--N", type=int, default=150, help="number of collocation intervals")
     p.add_argument("--tf-days", type=float, help="override transfer time")
     p.add_argument("--init", default="spiral", choices=["spiral", "linear", "easy_qp"])
+    p.add_argument("--pert", default="none", choices=list(PERT_MODES),
+                   help="perturbations in the dynamics: none (two-body), j2, full (J2 + Moon + Sun)")
+    p.add_argument("--epoch", help="departure epoch, UTC ISO format (default: scenario epoch_utc)")
     p.add_argument("--maxiter", type=int, default=500)
     p.add_argument("--ftol", type=float, default=1e-7,
                    help="SLSQP stopping tolerance on the (O(1)-scaled) fuel objective")
@@ -256,9 +274,15 @@ def main():
     sc = cfg.SCENARIOS[args.case]
     if args.tf_days:
         sc = dataclasses.replace(sc, t_f=args.tf_days * cfg.DAY)
+    if args.epoch:
+        sc = dataclasses.replace(sc, epoch_utc=args.epoch)
     print(sc.summary())
-    prob = Collocation(sc, args.N)
-    X0, U0 = initial_guess(sc, args.N, args.init)
+    pert = make_perturbations(sc, args.pert)
+    j2 = bool(pert is not None and pert.j2)
+    if pert is not None:
+        print(f"  perturbations: {pert.label()} (Moon/Sun orbit-averaged), epoch {sc.epoch_utc} UTC")
+    prob = Collocation(sc, args.N, pert)
+    X0, U0 = initial_guess(sc, args.N, args.init, j2)
     U0 = np.clip(U0, -0.99 * cfg.T_MAX_C, 0.99 * cfg.T_MAX_C)
     z0 = prob.pack(X0, U0)
     print(f"  SLSQP: N = {args.N} intervals, {prob.nz} variables, "
@@ -278,7 +302,7 @@ def main():
     runtime = time.perf_counter() - t0
 
     X, U = prob.unpack(res.x)
-    tgt = sc.target_state_abs()
+    tgt = sc.target_state_abs(j2)
     r_err = float(cfg.to_si(X[0, -1] - tgt[0], "length"))
     vr_err = float(cfg.to_si(X[2, -1] - tgt[2], "velocity"))
     vt_err = float(cfg.to_si(X[3, -1] - tgt[3], "velocity"))
@@ -301,13 +325,14 @@ def main():
                       cfg.to_si(X[3], "velocity"), cfg.to_si(X[4], "mass")])
     U_si = cfg.to_si(U, "force")
     RESULTS_DIR.mkdir(exist_ok=True)
-    out = RESULTS_DIR / f"hard_nlp_{sc.name}.npz"
+    out = RESULTS_DIR / f"hard_nlp_{sc.name}{result_suffix(args.pert)}.npz"
     np.savez(
         out, t=t, X=X_si, U=U_si, mass=X_si[4], X_canonical=X, U_canonical=U,
         success=res.success, status=res.status, message=str(res.message), nit=res.nit,
         fuel_kg=fuel_kg, final_r_error_m=r_err, final_vr_error_m_s=vr_err, final_vtheta_error_m_s=vt_err,
         max_defect_canonical=max_def, max_scaled_constraint=max_scaled_eq,
         solve_time_s=runtime, scenario=sc.name, t_f=sc.t_f, N=args.N, init=args.init,
+        pert=args.pert, epoch_utc=sc.epoch_utc,
     )
     print(f"  saved {out.name} in results/")
 

@@ -41,6 +41,7 @@ ISP = 3000.0                # s         (electric propulsion)
 M0 = 1000.0                 # kg        (initial spacecraft mass)
 T_MAX = 1.0                 # N         (max thrust per axis in Easy QP; max |T| in Hard)
 M_DRY = 500.0               # kg        (dry mass; Hard problem enforces m >= M_DRY)
+J2_EARTH = 1.08262668e-3    # -         (Earth oblateness, EGM2008)
 
 DAY = 86400.0               # s
 
@@ -103,6 +104,13 @@ M_DRY_C = float(to_canonical(M_DRY, "mass"))
 C_EXHAUST_C = ISP_C * G0_C          # effective exhaust velocity (canonical)
 
 
+def circular_speed(r, j2: bool = False):
+    """Circular speed at canonical radius r in the equatorial plane.
+    With J2 the extra inward pull 3/2 J2 mu R_E^2 / r^4 (R_E = 1) raises it."""
+    r = np.asarray(r, dtype=float)
+    return np.sqrt(MU_C / r + (1.5 * J2_EARTH * MU_C / r**3 if j2 else 0.0))
+
+
 # --------------------------------------------------------------------------
 # 3. Scenarios
 # --------------------------------------------------------------------------
@@ -132,17 +140,18 @@ class Scenario:
         self.dt = float(to_canonical(self.t_f, "time")) / self.N
 
     # ---- canonical boundary conditions (absolute nonlinear state) ----
-    def initial_state_abs(self) -> np.ndarray:
-        """[r, theta, v_r, v_theta] of the initial circular orbit (canonical)."""
+    def initial_state_abs(self, j2: bool = False) -> np.ndarray:
+        """[r, theta, v_r, v_theta] of the initial circular orbit (canonical).
+        j2=True uses the J2-corrected circular speed."""
         r = float(to_canonical(self.r_init, "length"))
-        return np.array([r, 0.0, 0.0, np.sqrt(MU_C / r)])
+        return np.array([r, 0.0, 0.0, float(circular_speed(r, j2))])
 
-    def target_state_abs(self) -> np.ndarray:
+    def target_state_abs(self, j2: bool = False) -> np.ndarray:
         """[r, theta, v_r, v_theta] of the target circular orbit (canonical).
-        theta is NaN when the final angle is free."""
+        theta is NaN when the final angle is free. j2 as in initial_state_abs."""
         r = float(to_canonical(self.r_target, "length"))
         th = np.nan if self.theta_final is None else self.theta_final
-        return np.array([r, th, 0.0, np.sqrt(MU_C / r)])
+        return np.array([r, th, 0.0, float(circular_speed(r, j2))])
 
     # ---- canonical boundary conditions (linearized perturbation state) ----
     def reference_state(self) -> np.ndarray:
@@ -179,14 +188,15 @@ class Scenario:
         P = 2 * np.pi * np.sqrt(max(self.r_init, self.r_target) ** 3 / MU_EARTH)
         return float(np.clip(3 * P / self.t_f, 0.05, 0.3))
 
-    def spiral_guess(self, tau):
+    def spiral_guess(self, tau, j2: bool = False):
         """Quasi-circular low-thrust spiral, used to initialise the Hard PINN and NLP.
 
         Tangential acceleration a(t) = |dv| W'(tau) / t_f follows a smooth ramp
         profile W (see ramp_profile), so the circular speed is
         v = v_init + dv W(tau) and r = mu / v^2. Because W'(0) = W'(1) = 0, the
         guess starts and ends on the circular orbits with v_r = 0 and no thrust.
-        Mass follows the rocket equation. Returns canonical arrays
+        Mass follows the rocket equation. With j2=True, v_theta is replaced by
+        the J2-corrected circular speed at r(tau). Returns canonical arrays
         X = [r, theta, v_r, v_theta, m] (5 x len) and U = [T_r, T_theta] (2 x len)
         at normalised times tau in [0, 1].
         """
@@ -202,7 +212,8 @@ class Scenario:
         theta = np.interp(tau, *self.theta_table())
         m = np.exp(-abs(dv) * W / C_EXHAUST_C)
         T_t = np.sign(self.r_target - self.r_init) * m * abs(dv) * Wp / tf
-        X = np.vstack([r, theta, v_r, v, m])
+        v_t = circular_speed(r, True) if j2 else v
+        X = np.vstack([r, theta, v_r, v_t, m])
         U = np.vstack([np.zeros_like(tau), T_t])
         return X, U
 

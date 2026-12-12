@@ -75,7 +75,7 @@ def main():
             pert = Perturbations(sc, eph, **kw) if any(kw.values()) else None
             t0 = time.perf_counter()
             tr, Xr = rollout(sc, m["tu"], m["U"], m["mode"], args.rk_method, args.rtol, args.n_plot, pert=pert)
-            dr, dv = orbit_errors(sc, Xr[:, -1])
+            dr, dv = orbit_errors(sc, Xr[:, -1], kw["j2"])
             curves[(name, label)] = (tr, Xr)
             rows.append({"Method": name, "Perturbations": label,
                          "Final radius error (km)": dr, "Final velocity error (m/s)": dv,

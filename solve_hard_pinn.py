@@ -36,6 +36,7 @@ Usage
     python solve_hard_pinn.py                         # leo_geo, defaults
     python solve_hard_pinn.py --case close_test
     python solve_hard_pinn.py --adam-steps 4000 --lbfgs-iters 200 --width 64
+    python solve_hard_pinn.py --pert full             # J2 + Moon + Sun (DE440s) in the physics
 """
 
 from __future__ import annotations
@@ -49,6 +50,7 @@ import torch
 import torch.nn as nn
 
 import data_config as cfg
+from ephemeris import PERT_MODES, make_perturbations, result_suffix
 
 torch.set_default_dtype(torch.float64)
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
@@ -59,8 +61,9 @@ EPS_THRUST = 1e-8   # smoothing inside sqrt(T_r^2 + T_theta^2 + eps), per spec
 # Network
 # --------------------------------------------------------------------------
 class HardPINN(nn.Module):
-    def __init__(self, sc: cfg.Scenario, width: int = 128, depth: int = 4):
+    def __init__(self, sc: cfg.Scenario, width: int = 128, depth: int = 4, j2: bool = False):
         super().__init__()
+        self.j2 = j2
         layers, d_in = [], 1
         for _ in range(depth):
             layers += [nn.Linear(d_in, width), nn.Tanh()]
@@ -106,7 +109,8 @@ class HardPINN(nn.Module):
         i0 = pos.detach().floor().long().clamp(0, self.n_tab - 2)
         w = pos - i0
         th = self.th_tab[i0] * (1 - w) + self.th_tab[i0 + 1] * w
-        return r, th, vr, v, m, Tt
+        vt = torch.sqrt(cfg.MU_C / r + 1.5 * cfg.J2_EARTH * cfg.MU_C / r**3) if self.j2 else v
+        return r, th, vr, vt, m, Tt
 
     def forward(self, tau):
         """tau: (M, 1). Returns states (5, M) and controls (2, M), canonical."""
@@ -129,11 +133,53 @@ class HardPINN(nn.Module):
 # --------------------------------------------------------------------------
 # Losses
 # --------------------------------------------------------------------------
+class TorchPerturbations:
+    """Orbit-averaged perturbing accelerations in torch (same model as
+    ephemeris.Perturbations.averaged): exact J2 plus Moon/Sun averaged over
+    one revolution, with Moon/Sun positions tabulated on a fine tau grid."""
+
+    def __init__(self, sc: cfg.Scenario, pert, n_grid: int = 4001, n_phi: int = 16):
+        self.j2 = pert.j2
+        self.j2_coef = pert.j2_coef
+        self.bodies = []
+        tau_g = np.linspace(0.0, 1.0, n_grid)
+        if pert.moon or pert.sun:
+            Rm, Rs = pert.third_body_positions(tau_g * sc.tf_c)
+            if pert.moon:
+                self.bodies.append((pert.mu_moon, torch.tensor(Rm)))
+            if pert.sun:
+                self.bodies.append((pert.mu_sun, torch.tensor(Rs)))
+        self.n_grid = n_grid
+        phi = torch.tensor(2 * np.pi * (np.arange(n_phi) + 0.5) / n_phi)
+        self.e_r = torch.stack([torch.cos(phi), torch.sin(phi), 0 * phi], dim=-1)   # (P, 3)
+        self.e_t = torch.stack([-torch.sin(phi), torch.cos(phi), 0 * phi], dim=-1)
+
+    def __call__(self, tau, r):
+        """tau (M,), r (M,) -> (a_r, a_theta), each (M,)."""
+        a_r = -self.j2_coef / r**4 if self.j2 else torch.zeros_like(r)
+        a_t = torch.zeros_like(r)
+        if self.bodies:
+            pos = (tau.detach() * (self.n_grid - 1))
+            i0 = pos.floor().long().clamp(0, self.n_grid - 2)
+            w = (pos - i0).unsqueeze(-1)
+            p = r[:, None, None] * self.e_r[None]                          # (M, P, 3)
+            for mu, tab in self.bodies:
+                R = tab[i0] * (1 - w) + tab[i0 + 1] * w                     # (M, 3)
+                d = R[:, None, :] - p
+                acc = mu * (d / d.norm(dim=-1, keepdim=True) ** 3
+                            - (R / R.norm(dim=-1, keepdim=True) ** 3)[:, None, :])
+                a_r = a_r + (acc * self.e_r).sum(-1).mean(-1)
+                a_t = a_t + (acc * self.e_t).sum(-1).mean(-1)
+        return a_r, a_t
+
+
 class HardLoss:
-    def __init__(self, sc: cfg.Scenario, model: HardPINN):
+    def __init__(self, sc: cfg.Scenario, model: HardPINN, pert=None):
         self.tf = sc.tf_c
-        x_start = sc.initial_state_abs()
-        x_target = sc.target_state_abs()
+        j2 = bool(pert is not None and pert.j2)
+        self.pert = None if pert is None else TorchPerturbations(sc, pert)
+        x_start = sc.initial_state_abs(j2)
+        x_target = sc.target_state_abs(j2)
         self.x_start = torch.tensor(np.append(x_start, cfg.M0_C))
         self.x_target = torch.tensor(x_target)
         self.target_mask = torch.tensor(sc.terminal_mask())  # r, (theta), v_r, v_theta
@@ -154,15 +200,16 @@ class HardLoss:
         self.bc_scale0 = torch.tensor([dr, 1.0, dv, dv, fuel_guess])
         self.bc_scaleN = torch.tensor([dr, 1.0, dv, dv])
 
-    def rhs(self, X, U):
+    def rhs(self, X, U, tau=None):
         r, th, vr, vt, m = X
         Tr, Tt = U
         Tmag = torch.sqrt(Tr**2 + Tt**2 + EPS_THRUST * cfg.T_MAX_C**2)
+        a_r, a_t = self.pert(tau.squeeze(-1), r) if self.pert is not None else (0.0, 0.0)
         return torch.stack([
             vr,
             vt / r,
-            Tr / m + vt**2 / r - cfg.MU_C / r**2,
-            Tt / m - vr * vt / r,
+            Tr / m + vt**2 / r - cfg.MU_C / r**2 + a_r,
+            Tt / m - vr * vt / r + a_t,
             -Tmag / cfg.C_EXHAUST_C,
         ])
 
@@ -174,7 +221,7 @@ class HardLoss:
             torch.autograd.grad(X[i], tau, torch.ones_like(X[i]), create_graph=True)[0].squeeze(-1)
             for i in range(5)
         ]) / self.tf                                          # d/dt = (1/t_f) d/dtau
-        return (dX - self.rhs(X, U)) / self.ode_scale
+        return (dX - self.rhs(X, U, tau)) / self.ode_scale
 
     def __call__(self, model, tau, w_fuel, w_phys, w_bc):
         L_ode = self.ode_residual(model, tau).pow(2).mean()
@@ -200,10 +247,10 @@ def collocation(M: int, random: bool):
 # --------------------------------------------------------------------------
 # Training
 # --------------------------------------------------------------------------
-def train(sc, args):
+def train(sc, args, pert=None):
     torch.manual_seed(args.seed)
-    model = HardPINN(sc, args.width, args.depth)
-    loss_fn = HardLoss(sc, model)
+    model = HardPINN(sc, args.width, args.depth, j2=bool(pert is not None and pert.j2))
+    loss_fn = HardLoss(sc, model, pert)
     hist = {k: [] for k in ("total", "fuel", "ode", "bc", "lr", "phase")}
 
     def log(total, parts, lr, phase):
@@ -286,6 +333,9 @@ def main():
     p.add_argument("--fuel-warmup", type=float, default=0.3, help="fraction of Adam steps to ramp w_fuel")
     p.add_argument("--n-eval", type=int, default=2001, help="output grid size")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--pert", default="none", choices=list(PERT_MODES),
+                   help="perturbations in the physics loss: none (two-body), j2, full (J2 + Moon + Sun)")
+    p.add_argument("--epoch", help="departure epoch, UTC ISO format (default: scenario epoch_utc)")
     p.add_argument("--log-every", type=int, default=500)
     args = p.parse_args()
 
@@ -293,11 +343,18 @@ def main():
     if args.tf_days:
         import dataclasses
         sc = dataclasses.replace(sc, t_f=args.tf_days * cfg.DAY)
+    if args.epoch:
+        import dataclasses
+        sc = dataclasses.replace(sc, epoch_utc=args.epoch)
     print(sc.summary())
+    pert = make_perturbations(sc, args.pert)
+    j2 = bool(pert is not None and pert.j2)
+    if pert is not None:
+        print(f"  perturbations: {pert.label()} (Moon/Sun orbit-averaged), epoch {sc.epoch_utc} UTC")
     print(f"  PINN {args.depth}x{args.width} tanh, M = {args.M}, Adam {args.adam_steps} + "
           f"L-BFGS {args.lbfgs_iters}, weights fuel/phys/bc = {args.w_fuel}/{args.w_phys}/{args.w_bc}")
 
-    model, loss_fn, hist, train_time = train(sc, args)
+    model, loss_fn, hist, train_time = train(sc, args, pert)
     tau, X, U, max_res = evaluate(sc, model, loss_fn, args.n_eval)
 
     # ---- SI conversion and report ----
@@ -305,11 +362,11 @@ def main():
     X_si = np.vstack([cfg.to_si(X[0], "length"), X[1], cfg.to_si(X[2], "velocity"),
                       cfg.to_si(X[3], "velocity"), cfg.to_si(X[4], "mass")])
     U_si = cfg.to_si(U, "force")
-    tgt = sc.target_state_abs()
+    tgt = sc.target_state_abs(j2)
     r_err = cfg.to_si(X[0, -1] - tgt[0], "length")
     vr_err = cfg.to_si(X[2, -1] - tgt[2], "velocity")
     vt_err = cfg.to_si(X[3, -1] - tgt[3], "velocity")
-    x0 = sc.initial_state_abs()
+    x0 = sc.initial_state_abs(j2)
     fuel_kg = X_si[4, 0] - X_si[4, -1]
     print(f"\n=== Hard PINN ({sc.name}) finished in {train_time:.1f} s ===")
     print(f"  fuel used           = {fuel_kg:.3f} kg  (final mass {X_si[4,-1]:.3f} kg)")
@@ -323,7 +380,8 @@ def main():
           + ", ".join(f"{v:.2e}" for v in max_res))
 
     RESULTS_DIR.mkdir(exist_ok=True)
-    out = RESULTS_DIR / f"hard_pinn_{sc.name}.npz"
+    tag = f"{sc.name}{result_suffix(args.pert)}"
+    out = RESULTS_DIR / f"hard_pinn_{tag}.npz"
     np.savez(
         out,
         t=t, tau=tau, X=X_si, U=U_si, mass=X_si[4],
@@ -333,9 +391,9 @@ def main():
         max_ode_residual_normalised=max_res,
         fuel_kg=fuel_kg, final_r_error_m=r_err, final_vr_error_m_s=vr_err, final_vtheta_error_m_s=vt_err,
         solve_time_s=train_time, scenario=sc.name, t_f=sc.t_f,
-        config=str(vars(args)),
+        config=str(vars(args)), pert=args.pert, epoch_utc=sc.epoch_utc,
     )
-    torch.save(model.state_dict(), RESULTS_DIR / f"hard_pinn_{sc.name}.pt")
+    torch.save(model.state_dict(), RESULTS_DIR / f"hard_pinn_{tag}.pt")
     print(f"  saved {out.name} (+ model weights .pt) in results/")
 
 

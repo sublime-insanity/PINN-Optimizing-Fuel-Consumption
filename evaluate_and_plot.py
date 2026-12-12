@@ -22,6 +22,7 @@ Usage
     python evaluate_and_plot.py                    # leo_geo
     python evaluate_and_plot.py --case close_test
     python evaluate_and_plot.py --rk-method DOP853 --rtol 1e-10
+    python evaluate_and_plot.py --pert full     # results from --pert full, judged with J2 + Moon + Sun
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ import numpy as np  # noqa: E402
 from scipy.integrate import solve_ivp  # noqa: E402
 
 import data_config as cfg  # noqa: E402
+from ephemeris import PERT_MODES, make_perturbations, result_suffix  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent
 RESULTS_DIR = ROOT / "results"
@@ -59,7 +61,7 @@ plt.rcParams.update({
 # --------------------------------------------------------------------------
 # Loading
 # --------------------------------------------------------------------------
-def load_methods(case: str) -> dict:
+def load_methods(case: str, suffix: str = "") -> dict:
     """Return {name: dict(t, X (5,K) SI, tu, U (2,·) SI, mode, solve_time, raw)}."""
     out = {}
     p = RESULTS_DIR / f"easy_qp_{case}.npz"
@@ -68,12 +70,12 @@ def load_methods(case: str) -> dict:
         X = np.vstack([d["X_abs"], np.full(d["t"].size, cfg.M0)])   # mass fixed in the linear model
         out["Easy QP"] = dict(t=d["t"], X=X, tu=d["t"], U=d["U"], mode="zoh",
                               solve_time=float(d["solve_time_s"]), raw=d)
-    p = RESULTS_DIR / f"hard_pinn_{case}.npz"
+    p = RESULTS_DIR / f"hard_pinn_{case}{suffix}.npz"
     if p.exists():
         d = np.load(p)
         out["Hard PINN"] = dict(t=d["t"], X=d["X"], tu=d["t"], U=d["U"], mode="linear",
                                 solve_time=float(d["solve_time_s"]), raw=d)
-    p = RESULTS_DIR / f"hard_nlp_{case}.npz"
+    p = RESULTS_DIR / f"hard_nlp_{case}{suffix}.npz"
     if p.exists():
         d = np.load(p)
         out["Hard NLP"] = dict(t=d["t"], X=d["X"], tu=d["t"], U=d["U"], mode="linear",
@@ -102,12 +104,15 @@ def rollout(sc, tu_si, U_si, mode, method, rtol, n_plot, pert=None):
 
     mode 'zoh'   : U[:, k] held constant on [tu_k, tu_{k+1})   (U has len(tu)-1 columns)
     mode 'linear': U linearly interpolated between nodes tu    (U has len(tu) columns)
+    pert: optional ephemeris.Perturbations (full, not averaged); with J2 the
+    rollout starts at the J2-corrected circular speed.
     Returns (t_dense [s], X_dense SI (5, n)), integrating segment by segment so
     the solver never steps across a control kink.
     """
     tu = cfg.to_canonical(tu_si, "time")
     U = cfg.to_canonical(U_si, "force")
-    x = np.append(sc.initial_state_abs(), cfg.M0_C)
+    # start on the true circular orbit of the dynamics being integrated
+    x = np.append(sc.initial_state_abs(bool(pert is not None and pert.j2)), cfg.M0_C)
     t_plot = np.linspace(0.0, tu[-1], n_plot)
     ts, xs = [np.array([0.0])], [x[:, None]]
     for k in range(len(tu) - 1):
@@ -148,7 +153,7 @@ def control_energy(m):
     return float(np.trapezoid(T2, m["tu"]))
 
 
-def max_dynamics_residual(m):
+def max_dynamics_residual(m, pert=None):
     """Max trapezoidal residual of the v_r and v_theta equations along the
     solver's own trajectory, in mm/s^2 (compare: T_max/m0 = 1 mm/s^2)."""
     X = si_to_can(m["X"])
@@ -159,17 +164,18 @@ def max_dynamics_residual(m):
     else:
         Uc = cfg.to_canonical(m["U"], "force")
         Ua, Ub = Uc[:, :-1], Uc[:, 1:]
-    fa = np.array([cfg.nonlinear_rhs(0, X[:, k], Ua[:, k]) for k in range(X.shape[1] - 1)]).T
-    fb = np.array([cfg.nonlinear_rhs(0, X[:, k + 1], Ub[:, k]) for k in range(X.shape[1] - 1)]).T
+    fa = np.array([cfg.nonlinear_rhs(t[k], X[:, k], Ua[:, k], pert=pert) for k in range(X.shape[1] - 1)]).T
+    fb = np.array([cfg.nonlinear_rhs(t[k + 1], X[:, k + 1], Ub[:, k], pert=pert) for k in range(X.shape[1] - 1)]).T
     dXdt = np.diff(X, axis=1) / np.diff(t)
     res = np.abs(dXdt - 0.5 * (fa + fb))[2:4]
     return float(cfg.to_si(res.max(), "acceleration") * 1e3)
 
 
-def orbit_errors(sc, x_final_si):
-    """(radius error km, velocity error m/s) of a final SI state vs the target orbit."""
+def orbit_errors(sc, x_final_si, j2: bool = False):
+    """(radius error km, velocity error m/s) of a final SI state vs the target
+    circular orbit (J2-corrected circular speed when j2=True)."""
     r_t = sc.r_target
-    v_t = np.sqrt(cfg.MU_EARTH / r_t)
+    v_t = float(cfg.to_si(cfg.circular_speed(cfg.to_canonical(r_t, "length"), j2), "velocity"))
     dr = (x_final_si[0] - r_t) / 1e3
     dv = float(np.hypot(x_final_si[2], x_final_si[3] - v_t))
     return float(dr), dv
@@ -307,27 +313,41 @@ def main():
     p.add_argument("--rtol", type=float, default=1e-9)
     p.add_argument("--n-plot", type=int, default=100_000, help="rollout output points")
     p.add_argument("--dpi", type=int, default=300)
+    p.add_argument("--pert", default="none", choices=list(PERT_MODES),
+                   help="evaluate the Hard results solved with this perturbation mode, and use "
+                        "the same (un-averaged) perturbations as the true dynamics")
+    p.add_argument("--epoch", help="departure epoch, UTC ISO format (default: from the results)")
     args = p.parse_args()
 
+    import dataclasses
     sc = cfg.SCENARIOS[args.case]
+    suffix = result_suffix(args.pert)
+    tag = f"{args.case}{suffix}"
     print(sc.summary())
-    methods = load_methods(args.case)
+    methods = load_methods(args.case, suffix)
+    if args.pert != "none":
+        epochs = {str(m["raw"]["epoch_utc"]) for k, m in methods.items() if k != "Easy QP"}
+        sc = dataclasses.replace(sc, epoch_utc=args.epoch or (epochs.pop() if len(epochs) == 1 else sc.epoch_utc))
+    pert = make_perturbations(sc, args.pert)
+    j2 = bool(pert is not None and pert.j2)
+    if pert is not None:
+        print(f"  true dynamics include {pert.label()} (full, not averaged), epoch {sc.epoch_utc} UTC")
     if not methods:
         print("No results found. Run solve_easy_qp.py / solve_hard_pinn.py / solve_hard_nlp.py first.")
         return
     t_f_saved = max(float(m["t"][-1]) for m in methods.values())
     if abs(t_f_saved - sc.t_f) > 1.0:
-        import dataclasses
         sc = dataclasses.replace(sc, t_f=t_f_saved)
         print(f"  (results use t_f = {t_f_saved/cfg.DAY:g} days)")
 
     rolls, rows = {}, []
     for name, m in methods.items():
         print(f"  rolling out {name} through the nonlinear dynamics ({args.rk_method}) ...", flush=True)
-        rolls[name] = rollout(sc, m["tu"], m["U"], m["mode"], args.rk_method, args.rtol, args.n_plot)
+        rolls[name] = rollout(sc, m["tu"], m["U"], m["mode"], args.rk_method, args.rtol, args.n_plot,
+                              pert=pert)
         tr, Xr = rolls[name]
-        sol_dr, sol_dv = orbit_errors(sc, m["X"][:, -1])
-        roll_dr, roll_dv = orbit_errors(sc, Xr[:, -1])
+        sol_dr, sol_dv = orbit_errors(sc, m["X"][:, -1], j2)
+        roll_dr, roll_dv = orbit_errors(sc, Xr[:, -1], j2)
         fuel = (Xr[4, 0] - Xr[4, -1]) if name == "Easy QP" else (m["X"][4, 0] - m["X"][4, -1])
         rows.append({
             "Method": name,
@@ -338,19 +358,19 @@ def main():
             "Final velocity error, solution (m/s)": sol_dv,
             "Final radius error, true rollout (km)": roll_dr,
             "Final velocity error, true rollout (m/s)": roll_dv,
-            "Max dynamics residual (mm/s^2)": max_dynamics_residual(m),
+            "Max dynamics residual (mm/s^2)": max_dynamics_residual(m, pert),
             "Solve time (s)": m["solve_time"],
         })
 
     # ---- table ----
     RESULTS_DIR.mkdir(exist_ok=True)
-    table = RESULTS_DIR / f"comparison_table_{args.case}.csv"
+    table = RESULTS_DIR / f"comparison_table_{tag}.csv"
     with open(table, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0]))
         w.writeheader()
         for row in rows:
             w.writerow({k: (f"{v:.6g}" if isinstance(v, float) else v) for k, v in row.items()})
-    print(f"\n=== Comparison ({args.case}) ===")
+    print(f"\n=== Comparison ({tag}) ===")
     keys = list(rows[0])[1:]
     width = max(len(k) for k in keys)
     print(" " * width + "".join(f"{r['Method']:>14}" for r in rows))
@@ -365,7 +385,7 @@ def main():
               + ", ".join(f"{v:.2e}" for v in mr))
 
     # ---- figures ----
-    fig_dir = FIG_ROOT / args.case
+    fig_dir = FIG_ROOT / tag
     fig_dir.mkdir(parents=True, exist_ok=True)
     fig_trajectory(sc, methods, rolls, fig_dir / "trajectory_2d.png", args.dpi)
     fig_controls(sc, methods, rolls, fig_dir / "controls_and_mass.png", args.dpi)
