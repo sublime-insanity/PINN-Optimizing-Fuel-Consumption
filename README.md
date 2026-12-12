@@ -82,6 +82,34 @@ physics. Always judge PINN fuel numbers with the true-rollout columns.
 
 Where the linearization is valid, all three methods agree.
 
+## Perturbations from real ephemerides (`perturbation_check.py`)
+
+`ephemeris.py` loads the JPL DE440s Earth/Moon/Sun states in `data/csv_output/de440s/`,
+forms geocentric Moon and Sun vectors with cubic Hermite interpolation, and gives the
+perturbing accelerations (Moon, Sun, Earth J2) projected into the orbital plane. The J2000
+x-y plane is Earth's equator, which is the GEO plane. The departure epoch is
+`Scenario.epoch_utc` (default 2027-01-01 UTC), and the spacecraft starts on the J2000 +X axis.
+
+Peak accelerations compared with the 1 mm/s² thrust: J2 is 12.5 mm/s² in LEO (purely
+radial) and 0.008 mm/s² at GEO; the Moon is 0.001 (LEO) to 0.007 (GEO) mm/s²; the Sun is
+0.0004 to 0.003 mm/s².
+
+Flying the two-body-optimal Hard thrust profiles through the perturbed dynamics (`leo_geo`):
+
+| Rollout | NLP r error | NLP v error | PINN r error | PINN v error |
+|---|---|---|---|---|
+| two-body | −10 km | 0.5 m/s | 112 km | 3.9 m/s |
+| + J2 | −79 km | 3.6 m/s | 46 km | 1.6 m/s |
+| + Moon | −10 km | 0.5 m/s | 113 km | 4.0 m/s |
+| + Sun | −10 km | 0.5 m/s | 112 km | 3.9 m/s |
+| Moon + Sun + J2 | −79 km | 3.5 m/s | 46 km | 1.6 m/s |
+
+J2 dominates the in-plane error: under J2 the two-body circular LEO speed is 5.5 m/s too
+slow, so the orbit starts slightly eccentric (±20 km per revolution). The Moon and Sun change
+the final in-plane orbit by less than 1 km because their pull averages out over ~770
+revolutions. Their real effect on GEO is out of plane (inclination drift of roughly 0.8°/year),
+which this 2D model cannot represent.
+
 ## Project structure
 
 ```
@@ -90,9 +118,12 @@ solve_easy_qp.py      Easy Problem: convex QP baseline (CVXPY)
 solve_hard_pinn.py    Hard Problem: PINN (PyTorch)
 solve_hard_nlp.py     Hard Problem: collocation + SLSQP benchmark
 evaluate_and_plot.py  nonlinear rollouts, comparison table, report figures
+ephemeris.py          DE440s Moon/Sun interpolation + Moon/Sun/J2 perturbing accelerations
+perturbation_check.py fly Hard solutions through perturbed dynamics
+data/                 JPL DE440s kernels and Earth/Moon/Sun CSVs (see data/README.md)
 requirements.txt      pinned package versions
 results/              *.npz / *.csv solver outputs, comparison_table_<case>.csv, PINN weights (.pt)
-figures/<case>/       trajectory_2d.png, controls_and_mass.png, pinn_convergence.png
+figures/<case>/       trajectory_2d.png, controls_and_mass.png, pinn_convergence.png, perturbation_effect.png
 ```
 
 All outputs are named by scenario, e.g. `results/hard_pinn_leo_geo.npz`.
@@ -113,6 +144,7 @@ python solve_easy_qp.py                       # both scenarios, ~1 s
 python solve_hard_nlp.py --case leo_geo       # ~10 s
 python solve_hard_pinn.py --case leo_geo      # ~3-4 min on a laptop CPU
 python evaluate_and_plot.py --case leo_geo    # ~1 min (nonlinear rollouts)
+python perturbation_check.py --case leo_geo   # ~1 min (Moon/Sun/J2 rollouts)
 ```
 
 Repeat the last three commands with `--case close_test` for the validation scenario.

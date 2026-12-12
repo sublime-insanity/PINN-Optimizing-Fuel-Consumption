@@ -118,6 +118,7 @@ class Scenario:
     r_ref: float | None = None    # m, linearization radius r0 (default: midpoint)
     theta_final: float | None = None  # rad, None -> final angle left free
     description: str = ""
+    epoch_utc: str = "2027-01-01T00:00:00"  # departure epoch (used only by ephemeris perturbations)
 
     # derived (canonical) quantities, filled in __post_init__
     r0: float = field(init=False)
@@ -277,20 +278,23 @@ def ramp_profile(tau, d: float, xp=np):
 # --------------------------------------------------------------------------
 # 4. Dynamics
 # --------------------------------------------------------------------------
-def nonlinear_rhs(t, x, u, mu=MU_C, isp=ISP_C, g0=G0_C):
+def nonlinear_rhs(t, x, u, mu=MU_C, isp=ISP_C, g0=G0_C, pert=None):
     """Polar equations of motion with mass depletion (canonical units by default).
 
     x = [r, theta, v_r, v_theta, m], u = [T_r, T_theta].
     Pass a 4-element x to integrate with constant mass (m = 1 canonical).
+    pert: optional callable (t, r, theta) -> (a_r, a_theta) adding perturbing
+    accelerations, e.g. ephemeris.Perturbations (Moon, Sun, J2).
     """
     r, th, vr, vt = x[:4]
     m = x[4] if len(x) > 4 else M0_C
     Tr, Tt = u
+    ar, at = pert(t, r, th) if pert is not None else (0.0, 0.0)
     dx = [
         vr,
         vt / r,
-        Tr / m + vt**2 / r - mu / r**2,
-        Tt / m - vr * vt / r,
+        Tr / m + vt**2 / r - mu / r**2 + ar,
+        Tt / m - vr * vt / r + at,
     ]
     if len(x) > 4:
         dx.append(-np.hypot(Tr, Tt) / (isp * g0))

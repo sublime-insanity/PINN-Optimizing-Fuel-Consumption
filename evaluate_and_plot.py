@@ -97,7 +97,7 @@ def can_to_si(X):
 # --------------------------------------------------------------------------
 # True nonlinear rollout
 # --------------------------------------------------------------------------
-def rollout(sc, tu_si, U_si, mode, method, rtol, n_plot):
+def rollout(sc, tu_si, U_si, mode, method, rtol, n_plot, pert=None):
     """Integrate the nonlinear 5-state ODE under the given thrust profile.
 
     mode 'zoh'   : U[:, k] held constant on [tu_k, tu_{k+1})   (U has len(tu)-1 columns)
@@ -119,7 +119,7 @@ def rollout(sc, tu_si, U_si, mode, method, rtol, n_plot):
 
         def f(t, s, t0=t0, t1=t1, u0=u0, u1=u1):
             w = (t - t0) / (t1 - t0)
-            return cfg.nonlinear_rhs(t, s, (1 - w) * u0 + w * u1)
+            return cfg.nonlinear_rhs(t, s, (1 - w) * u0 + w * u1, pert=pert)
 
         te = t_plot[(t_plot > t0) & (t_plot < t1)]
         te = np.append(te, t1)
