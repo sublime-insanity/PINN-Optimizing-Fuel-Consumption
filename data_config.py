@@ -40,6 +40,7 @@ G0 = 9.80665                # m/s^2     (standard gravity)
 ISP = 3000.0                # s         (electric propulsion)
 M0 = 1000.0                 # kg        (initial spacecraft mass)
 T_MAX = 1.0                 # N         (max thrust per axis in Easy QP; max |T| in Hard)
+M_DRY = 500.0               # kg        (dry mass; Hard problem enforces m >= M_DRY)
 
 DAY = 86400.0               # s
 
@@ -98,6 +99,8 @@ M0_C = 1.0
 T_MAX_C = float(to_canonical(T_MAX, "force"))
 ISP_C = float(to_canonical(ISP, "time"))
 G0_C = float(to_canonical(G0, "acceleration"))
+M_DRY_C = float(to_canonical(M_DRY, "mass"))
+C_EXHAUST_C = ISP_C * G0_C          # effective exhaust velocity (canonical)
 
 
 # --------------------------------------------------------------------------
@@ -162,6 +165,56 @@ class Scenario:
         A_c, B_c = continuous_matrices(self.r0, M0_C, MU_C)
         return discretize(A_c, B_c, self.dt, method)
 
+    @property
+    def tf_c(self) -> float:
+        """Transfer time in canonical units."""
+        return float(to_canonical(self.t_f, "time"))
+
+    @property
+    def ramp_width(self) -> float:
+        """Fraction of t_f over which the guess ramps thrust up/down at each end:
+        at least 3 orbital periods of the slower end orbit (so the spiral stays
+        quasi-static and starts/ends with v_r = 0), between 5% and 30% of t_f."""
+        P = 2 * np.pi * np.sqrt(max(self.r_init, self.r_target) ** 3 / MU_EARTH)
+        return float(np.clip(3 * P / self.t_f, 0.05, 0.3))
+
+    def spiral_guess(self, tau):
+        """Quasi-circular low-thrust spiral, used to initialise the Hard PINN and NLP.
+
+        Tangential acceleration a(t) = |dv| W'(tau) / t_f follows a smooth ramp
+        profile W (see ramp_profile), so the circular speed is
+        v = v_init + dv W(tau) and r = mu / v^2. Because W'(0) = W'(1) = 0, the
+        guess starts and ends on the circular orbits with v_r = 0 and no thrust.
+        Mass follows the rocket equation. Returns canonical arrays
+        X = [r, theta, v_r, v_theta, m] (5 x len) and U = [T_r, T_theta] (2 x len)
+        at normalised times tau in [0, 1].
+        """
+        tau = np.asarray(tau, dtype=float)
+        tf, d = self.tf_c, self.ramp_width
+        vi = np.sqrt(MU_C / to_canonical(self.r_init, "length"))
+        vf = np.sqrt(MU_C / to_canonical(self.r_target, "length"))
+        dv = vf - vi
+        W, Wp = ramp_profile(tau, d)
+        v = vi + dv * W
+        r = MU_C / v**2
+        v_r = -2.0 * MU_C * dv * Wp / (tf * v**3)
+        theta = np.interp(tau, *self.theta_table())
+        m = np.exp(-abs(dv) * W / C_EXHAUST_C)
+        T_t = np.sign(self.r_target - self.r_init) * m * abs(dv) * Wp / tf
+        X = np.vstack([r, theta, v_r, v, m])
+        U = np.vstack([np.zeros_like(tau), T_t])
+        return X, U
+
+    def theta_table(self, n: int = 20001):
+        """(tau, theta) table of the spiral guess: theta = t_f * int v^3/mu dtau."""
+        tau = np.linspace(0.0, 1.0, n)
+        vi = np.sqrt(MU_C / to_canonical(self.r_init, "length"))
+        vf = np.sqrt(MU_C / to_canonical(self.r_target, "length"))
+        W, _ = ramp_profile(tau, self.ramp_width)
+        rate = self.tf_c * (vi + (vf - vi) * W) ** 3 / MU_C
+        theta = np.concatenate([[0.0], np.cumsum(0.5 * (rate[1:] + rate[:-1]) * np.diff(tau))])
+        return tau, theta
+
     def summary(self) -> str:
         return (
             f"[{self.name}] {self.description}\n"
@@ -197,6 +250,28 @@ SCENARIOS: dict[str, Scenario] = {
         description="7000 km -> 7050 km close-orbit test (linearization valid)",
     ),
 }
+
+
+def ramp_profile(tau, d: float, xp=np):
+    """Smooth 0 -> 1 profile W(tau) on [0, 1] and its derivative W'(tau).
+
+    W' is proportional to a 'trapezoid with sin^2 edges': it rises from 0 over
+    [0, d], stays flat, and falls back to 0 over [1-d, 1]. W(0) = 0, W(1) = 1,
+    W'(0) = W'(1) = 0. Works with numpy (xp=np) or torch (xp=torch) tensors.
+    """
+    pi = np.pi
+    total = 1.0 - d                                  # integral of the unnormalised w
+
+    def up_int(x):                                   # int_0^x sin^2(pi s / 2d) ds
+        return x / 2 - d / (2 * pi) * xp.sin(pi * x / d)
+
+    lo = tau < d
+    hi = tau > 1.0 - d
+    w = xp.where(lo, xp.sin(pi * tau / (2 * d)) ** 2,
+                 xp.where(hi, xp.sin(pi * (1.0 - tau) / (2 * d)) ** 2, tau * 0 + 1.0))
+    I = xp.where(lo, up_int(tau),
+                 xp.where(hi, total - up_int(1.0 - tau), d / 2 + (tau - d)))
+    return I / total, w / total
 
 
 # --------------------------------------------------------------------------

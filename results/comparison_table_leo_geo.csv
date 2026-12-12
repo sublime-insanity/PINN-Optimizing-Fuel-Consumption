@@ -1,0 +1,4 @@
+Method,Fuel consumed (kg),Rollout fuel (kg),Control energy int|T|^2 dt (N^2 s),"Final radius error, solution (km)","Final velocity error, solution (m/s)","Final radius error, true rollout (km)","Final velocity error, true rollout (m/s)",Max dynamics residual (mm/s^2),Solve time (s)
+Easy QP,87.5408,87.5408,750029,5.21541e-11,1.40005e-10,-32328.4,3288.57,574.027,0.122487
+Hard PINN,144.757,144.758,1.81927e+06,1.054,0.0274501,112.408,3.93628,0.0270241,195.627
+Hard NLP,144.561,144.561,1.81634e+06,0,0,-10.1805,0.526304,1.29293e-11,8.18997
