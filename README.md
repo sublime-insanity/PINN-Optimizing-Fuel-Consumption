@@ -107,17 +107,18 @@ two-body one), and the target is the J2-corrected circular GEO orbit.
 | + Sun | −10 km | 0.5 m/s | 112 km | 3.9 m/s |
 | Moon + Sun + J2 | 81 km | 2.9 m/s | 204 km | 7.3 m/s |
 
-**Perturbation-aware optimization** (`--pert full`, judged with the full Moon + Sun + J2 dynamics):
+**Perturbation-aware optimization**: each solver is optimized with the perturbations and judged
+under the same physics, un-averaged:
 
-| | Hard NLP | Hard PINN |
-|---|---|---|
-| Fuel | 144.5 kg | 144.7 kg |
-| Final radius error, true rollout | −10 km | 137 km |
-| Final velocity error, true rollout | 0.9 m/s | 4.8 m/s |
-| Solve time | 17 s | 228 s |
+| | NLP, `--pert j2` | NLP, `--pert full` | PINN, `--pert j2` | PINN, `--pert full` |
+|---|---|---|---|---|
+| Fuel | 144.5 kg | 144.5 kg | 144.9 kg | 144.7 kg |
+| Final radius error, true rollout | −10 km | −10 km | 328 km | 137 km |
+| Final velocity error, true rollout | 0.8 m/s | 0.9 m/s | 11.7 m/s | 4.8 m/s |
+| Solve time | 16 s | 17 s | 205 s | 228 s |
 
 Including the perturbations in the optimization cuts the NLP's arrival error about 8×, back
-to the accuracy it has in the ideal two-body world. The PINN improves from 204 km to 137 km.
+to the accuracy it has in the ideal two-body world. The PINN is less consistent: with Moon + Sun + J2 it improves from 204 km to 137 km, but the J2-only run ends 328 km out, worse than flying its two-body solution under J2 (203 km). Its own trajectory meets the target to about 1 km in both runs, so the miss comes from the small leftover ODE residual (about 3% of the thrust acceleration in v_r) building up over 770 revolutions.
 Fuel barely changes (about 0.1 kg).
 
 In the optimizers, J2 is exact. The Moon and Sun are **orbit-averaged** (`Perturbations.averaged`):
@@ -145,6 +146,7 @@ app.py                Streamlit UI: run every solver, watch training, compare, r
 ui_theme.py           the app's look (black/red sci-fi theme, animated orbit header, plot template)
 .streamlit/config.toml  Streamlit dark theme
 tests/                pytest suite (physics, Jacobians, solvers, ephemeris; ~5 s)
+make_submission.py    builds the submission ZIP (code, results, figures, data CSVs, report)
 requirements.txt      pinned package versions
 results/              *.npz / *.csv solver outputs, comparison_table_<case>.csv, PINN weights (.pt)
 figures/<case>/       trajectory_2d.png, controls_and_mass.png, pinn_convergence.png, perturbation_effect.png
